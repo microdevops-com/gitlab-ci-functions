@@ -127,3 +127,29 @@ deploy_dev:
     - if [ "$ENV_STATE" = changed ] && [ "$OLD_ID" = "$(ssh_docker_container_id "$DEPLOY_SERVER" "app-$DEPLOY_APP")" ]; then ssh_docker_restart "$DEPLOY_SERVER" "app-$DEPLOY_APP" 60; fi
     - ssh_docker_wait_healthy "$DEPLOY_SERVER" "app-$DEPLOY_APP"
 ```
+
+## Docker app deploy via Salt appsvc (`appsvc.sh`)
+For hosts managed by the `appsvc` formula of microdevops-formula. Deploys one
+`ci_deploy_only` container of an appsvc instance with the image CI built
+(`salt-call state.apply appsvc` with pillar `appsvc:_ci_deploy_docker_v1`). The
+function sshes as `root` to the target; port comes from `DOCKER_SERVER_SSH_PORT`,
+extra salt-call args from `SALT_CALL_EXTRA_ARGS`. Needs `jq` 1.6 or newer on the
+runner (sourcing fails without jq).
+
+| Function | Purpose |
+|---|---|
+| `ssh_salt_call_appsvc_deploy SERVER INSTANCE CONTAINER IMAGE [--environment VAR]... [--environment-file VAR]...` | Deploy `IMAGE` to container `CONTAINER` of appsvc instance `INSTANCE`. `--environment VAR` adds the CI variable `VAR` to the container env (pillar wins; not for secrets); `--environment-file VAR` writes it to the container's `environment_file` (for secrets). `VAR` must be exported. A failed state fails the job |
+
+```
+deploy_dev:
+  script:
+    - . .gitlab-ci-functions/appsvc.sh
+    - ssh_salt_call_appsvc_deploy "$DEPLOY_SERVER" "$DEPLOY_APP" app "$IMAGE" --environment-file APP_SECRET
+```
+
+Values are passed to the server on ssh's stdin, so they stay out of the job log
+and the runner's process list. On the server they are in salt-call's `pillar=`
+argument while it runs, and salt-call's return event carries them to the Salt
+master: its event bus and job cache (`keep_jobs`, 24h by default) hold the
+`--environment-file` values too. That is accepted on purpose: the Salt master
+already holds every secret of the hosts it manages.
