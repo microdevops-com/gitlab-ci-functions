@@ -131,25 +131,45 @@ deploy_dev:
 ## Docker app deploy via Salt appsvc (`appsvc.sh`)
 For hosts managed by the `appsvc` formula of microdevops-formula. Deploys one
 `ci_deploy_only` container of an appsvc instance with the image CI built
-(`salt-call state.apply appsvc` with pillar `appsvc:_ci_deploy_docker_v1`). The
-function sshes as `root` to the target; port comes from `DOCKER_SERVER_SSH_PORT`,
-extra salt-call args from `SALT_CALL_EXTRA_ARGS`. Needs `jq` 1.6 or newer on the
-runner (sourcing fails without jq).
+(`state.apply appsvc` with pillar `appsvc:_ci_deploy_docker_v1`). Two functions
+with the same arguments, one per way Salt reaches the host. Needs `jq` 1.6 or
+newer on the runner (sourcing fails without jq).
 
 | Function | Purpose |
 |---|---|
-| `ssh_salt_call_appsvc_deploy SERVER INSTANCE CONTAINER IMAGE [--environment VAR]... [--environment-file VAR]...` | Deploy `IMAGE` to container `CONTAINER` of appsvc instance `INSTANCE`. `--environment VAR` adds the CI variable `VAR` to the container env (pillar wins; not for secrets); `--environment-file VAR` writes it to the container's `environment_file` (for secrets). `VAR` must be exported. A failed state fails the job |
+| `ssh_salt_call_appsvc_deploy SERVER INSTANCE CONTAINER IMAGE [--environment VAR]... [--environment-file VAR]...` | Hosts with a Salt master: ssh as `root` to `SERVER` and run `salt-call` there. Port from `DOCKER_SERVER_SSH_PORT`, extra salt-call args from `SALT_CALL_EXTRA_ARGS` |
+| `docker_salt_appsvc_deploy SERVER INSTANCE CONTAINER IMAGE [--environment VAR]... [--environment-file VAR]...` | Hosts without a Salt master: log in to `SALT_REGISTRY` with `SALT_USER`/`SALT_TOKEN`, pull `SALT_IMAGE` (the client's salt-ssh image) and run `salt-ssh` from it on the runner, through a fresh ssh-agent holding the runner's key. `SERVER` is the roster id. Extra salt-ssh args from `SALT_SSH_EXTRA_ARGS`, e.g. `--roster-file=...` |
+
+Both deploy `IMAGE` to container `CONTAINER` of appsvc instance `INSTANCE`.
+`--environment VAR` adds the CI variable `VAR` to the container env (pillar
+wins; not for secrets); `--environment-file VAR` writes it to the container's
+`environment_file` (for secrets). `VAR` must be exported. A failed state fails
+the job.
 
 ```
 deploy_dev:
   script:
     - . .gitlab-ci-functions/appsvc.sh
     - ssh_salt_call_appsvc_deploy "$DEPLOY_SERVER" "$DEPLOY_APP" app "$IMAGE" --environment-file APP_SECRET
+
+deploy_no_salt_master:
+  script:
+    - . .gitlab-ci-functions/appsvc.sh
+    - docker_salt_appsvc_deploy "$DEPLOY_SERVER" "$DEPLOY_APP" app "$IMAGE" --environment-file APP_SECRET
 ```
 
-Values are passed to the server on ssh's stdin, so they stay out of the job log
-and the runner's process list. On the server they are in salt-call's `pillar=`
-argument while it runs, and salt-call's return event carries them to the Salt
-master: its event bus and job cache (`keep_jobs`, 24h by default) hold the
-`--environment-file` values too. That is accepted on purpose: the Salt master
-already holds every secret of the hosts it manages.
+Values never reach the job log or a command line on the runner's shell side:
+they go on stdin, to ssh or to `docker run`.
+
+- `ssh_salt_call_appsvc_deploy`: on the server they are in salt-call's
+  `pillar=` argument while it runs, and salt-call's return event carries them to
+  the Salt master: its event bus and job cache (`keep_jobs`, 24h by default)
+  hold the `--environment-file` values too. That is accepted on purpose: the
+  Salt master already holds every secret of the hosts it manages.
+- `docker_salt_appsvc_deploy`: inside the container, and so in the runner's
+  process list, they are in salt-ssh's `pillar=` argument while it runs. The
+  registry login goes to a temporary `DOCKER_CONFIG` that is removed after the
+  pull, so `SALT_TOKEN` doesn't stay in the runner's docker config. What this
+  setup needs, beyond the variables: the runner reaches `SALT_REGISTRY`, and
+  the runner's ssh key is in root's `authorized_keys` on `SERVER`. Keep in mind
+  that `SALT_IMAGE` holds the client's whole Salt tree, pillars included.
